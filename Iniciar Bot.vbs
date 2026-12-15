@@ -42,7 +42,7 @@ End If
 If Not usar_venv Then
     MsgBox "Ambiente Python nao configurado!" & vbCrLf & vbCrLf & _
            "Por favor, execute o arquivo 'Instalar.bat' nesta pasta para configurar o bot.", _
-           vbCritical, "Bot Santander"
+           vbCritical, "Bot Empresario"
     WScript.Quit 1
 End If
 

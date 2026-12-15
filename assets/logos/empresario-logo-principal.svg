@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 460" width="640" height="460">
+  <g transform="translate(192, 24)">
+    
+  <defs>
+    <linearGradient id="empRim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="50%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#B45309"/>
+    </linearGradient>
+    <linearGradient id="empSilver" x1="10%" y1="5%" x2="90%" y2="95%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="50%" stop-color="#D4D4D8"/>
+      <stop offset="100%" stop-color="#71717A"/>
+    </linearGradient>
+    <linearGradient id="empGold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="45%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#B45309"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Harmonized pentagonal tech shield -->
+  <polygon points="128,18 220,48 206,156 128,234 50,156 36,48"
+           fill="#101014" stroke="url(#empRim)" stroke-width="10" stroke-linejoin="miter"/>
+  <polygon points="128,31 207,57 195,150 128,219 61,150 49,57"
+           fill="none" stroke="#2A2A2F" stroke-width="2"/>
+
+  <!-- Geometric executive bust connected cleanly to collar -->
+  <!-- Hair & upper cranium silver facet -->
+  <polygon points="108,52 128,44 148,54 144,68 112,68" fill="#F8FAFC"/>
+  <polygon points="128,44 148,54 144,68 128,68" fill="#A1A1AA"/>
+  <!-- Angular jawline & neck shadow -->
+  <polygon points="112,68 144,68 139,88 128,96 117,88" fill="#D4D4D8"/>
+  <polygon points="128,68 144,68 139,88 128,96" fill="#94A3B8"/>
+  <polygon points="119,88 128,96 137,88 135,100 121,100" fill="#3F3F46"/>
+
+  <!-- Tailored silver blazer shoulders & torso -->
+  <polygon points="64,122 104,98 118,182 72,166" fill="url(#empSilver)"/>
+  <polygon points="192,122 152,98 138,182 184,166" fill="#A1A1AA"/>
+  <polygon points="72,166 118,182 128,200 84,180" fill="#52525B"/>
+  <polygon points="184,166 138,182 128,200 172,180" fill="#3F3F46"/>
+
+  <!-- Crisp shirt V with subtle dark collar separation -->
+  <polygon points="102,98 154,98 128,182" fill="#18181B"/>
+  <polygon points="106,99 150,99 128,174" fill="#F8FAFC"/>
+
+  <!-- Sharp faceted blazer lapels -->
+  <polygon points="104,98 86,120 104,136 94,146 124,192 128,176" fill="#E4E4E7"/>
+  <polygon points="152,98 170,120 152,136 162,146 132,192 128,176" fill="#71717A"/>
+
+  <!-- Gold pocket square accent -->
+  <polygon points="152,148 170,144 166,154 152,155" fill="url(#empGold)"/>
+
+  <!-- Precision Windsor Gold Tie -->
+  <polygon points="118,98 138,98 134,114 122,114" fill="#FDE68A"/>
+  <polygon points="122,114 134,114 139,170 128,192 117,170" fill="url(#empGold)"/>
+  <polygon points="128,114 134,114 139,170 128,192" fill="#D97706" opacity="0.55"/>
+
+  </g>
+  <g transform="translate(320, 342) skewX(-10)">
+    <text text-anchor="middle" font-family="Space Grotesk, Segoe UI, Arial, sans-serif" font-weight="800" font-size="60" letter-spacing="3">
+      <tspan fill="#E4E4E7">BOT </tspan><tspan fill="#F59E0B">EMPRESÁRIO</tspan>
+    </text>
+  </g>
+  <text x="320" y="394" text-anchor="middle" fill="#A1A1AA" font-family="Inter, Segoe UI, Arial, sans-serif" font-weight="500" font-size="17" letter-spacing="8">HIGIENIZAÇÃO E PRODUTOS</text>
+</svg>

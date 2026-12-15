@@ -1,5 +1,5 @@
 @echo off
-title Bot Santander - Instalacao
+title Bot Empresario - Instalacao
 cd /d "%~dp0"
 
 echo Procurando Python...

@@ -583,6 +583,7 @@ class BraveWorker(threading.Thread):
         """Consome clientes da fila central atribuídos a este worker."""
         import bot_santander as core_bot
 
+        telefone_autorizado = core_bot.telefone_autorizado_santander()
         processados_no_burst = 0
         proximo_descanso = random.randint(core_bot.BURST_MIN, core_bot.BURST_MAX)
 
@@ -600,13 +601,11 @@ class BraveWorker(threading.Thread):
             req_id = cliente["request_id"]
             nome = cliente["nome"]
             cpf_raw = cliente["cpf_raw"]
-            ddd = cliente["ddd"]
-            fone = cliente["fone"]
-
             # Sanitização e Validação Estrita de Dados
             cpf_digits = "".join(ch for ch in cpf_raw if ch.isdigit())
             cpf = cpf_digits.lstrip("0").zfill(11) if len(cpf_digits) > 11 else cpf_digits.zfill(11)
-            telefone = security_config.sanitize_phone(ddd, fone)
+            linha = self.queue_mgr.df.loc[idx]
+            telefones = core_bot.telefones_para_simulacao(linha, telefone_autorizado)
 
             cpf_mascarado = security_config.mask_cpf(cpf)
             self.cliente_atual = f"{nome[:20]} ({cpf_mascarado})"
@@ -627,22 +626,11 @@ class BraveWorker(threading.Thread):
                 self.etapa_atual = "Preenchendo"
                 self._notificar_estado()
 
-                # Limpeza prévia do formulário
-                core_bot.aguardar_formulario(self._page)
+                if not telefones:
+                    core_bot._limpar_telefone_visivel(self._page)
+                    raise core_bot.TelefoneNaoAceito("Sem celular válido ou padrão autorizado para a consulta.")
                 time.sleep(random.uniform(1.2, 2.0))
-
-                # Preenchimento robusto
-                core_bot._pausa()
-                core_bot._mover_mouse(self._page)
-                core_bot._digitar(self._page.get_by_label("Nome PF ou Sócio"), nome)
-                core_bot._pausa()
-                core_bot._mover_mouse(self._page)
-                core_bot._digitar(self._page.get_by_label("CPF ou CNPJ"), cpf)
-                core_bot._pausa()
-                core_bot._mover_mouse(self._page)
-                core_bot._digitar(self._page.get_by_label("DDD + Celular"), telefone)
-                core_bot._pausa()
-                self._page.locator('button:has-text("Ver produtos")').click()
+                core_bot.preencher_formulario(self._page, nome, cpf, telefones)
 
                 self.etapa_atual = "Vitrine de produtos"
                 self._notificar_estado()
@@ -660,6 +648,12 @@ class BraveWorker(threading.Thread):
                 # Salva no coletor central
                 self.collector.salvar(self.queue_mgr.df)
 
+            except core_bot.TelefoneNaoAceito as e:
+                logger.warning(f"[{req_id}] {e}")
+                status_resultado = core_bot.PENDENCIA_TELEFONE
+                self.queue_mgr.mark_completed(req_id, status_resultado)
+                self.processados += 1
+                self.collector.salvar(self.queue_mgr.df)
             except Exception as e:
                 logger.warning(f"[{req_id}] Falha na simulação: {e}")
                 self.erros += 1
@@ -682,12 +676,16 @@ class BraveWorker(threading.Thread):
                 "total": sumario["total"],
                 "nome": nome,
                 "cpf": cpf,
+                "fone": str(linha["telefone_original"]) if pd.notna(linha["telefone_original"]) else "",
                 "status": status_resultado,
                 "sim": sumario["sim"],
                 "nao": sumario["nao"],
                 "erros": sumario["erros"],
                 "worker_id": self.worker_id,
             })
+
+            if status_resultado == core_bot.PENDENCIA_TELEFONE:
+                continue
 
             # Retorno seguro ao formulário
             self.etapa_atual = "Retornando ao form"
@@ -728,6 +726,9 @@ class MultiBraveCoordinator:
     """Orquestra a criação, balanceamento, redimensionamento e parada dos workers."""
 
     def __init__(self, df: pd.DataFrame, caminho_saida: str, status_queue, stop_event: threading.Event):
+        from bot_santander import preparar_telefones_resultado
+
+        preparar_telefones_resultado(df)
         self.df = df
         self.caminho_saida = caminho_saida
         self.caminho_sim = "com_refinanciamento.xlsx"

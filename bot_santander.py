@@ -3,17 +3,18 @@ RPA - Parceiro Santander | Simulação de Crédito Consignado
 """
 
 import os
+import re
 import time
 import random
 import logging
-import pandas as pd
-
 import threading
 import queue as _queue_mod
+from urllib.parse import urlsplit
 
-from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
-
-import security_config
+import pandas as pd
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import sync_playwright
 
 try:
     from playwright_stealth import stealth_sync
@@ -26,8 +27,17 @@ except ImportError:
 # ---------------------------------------------------------------------------
 ARQUIVO_ENTRADA = "clientes.csv"
 ARQUIVO_SAIDA   = "resultado_filtrado.xlsx"
+PENDENCIA_TELEFONE = "Pendência de telefone"
+STATUS_ERRO = ("Erro", "CPF Inválido", "Telefone Inválido")
+STATUS_REPROCESSAVEIS = ("Erro", "Telefone Inválido", PENDENCIA_TELEFONE)
 URL_FORMULARIO  = "https://www.parceirosantander.com.br/spa-base/logged-area/recommendation/"
 URL_LANDING     = "https://www.parceirosantander.com.br/spa-base/landing-page"
+_PORTAL = urlsplit(URL_FORMULARIO)
+_HOSTS_SANTANDER = {_PORTAL.hostname, "login.santander.com.br"}
+_ORIENTACAO_LOGIN = (
+    "No Brave, clique em Acessar o Portal e conclua o login, inclusive o código de verificação se solicitado. "
+    "Depois, abra a área de recomendação se ela não aparecer automaticamente."
+)
 PERFIL_DIR      = os.path.join(
     os.environ.get("LOCALAPPDATA", os.path.expanduser(r"~\AppData\Local")),
     r"BraveSoftware\Brave-Browser\User Data",
@@ -52,8 +62,8 @@ def _achar_brave() -> str:
 
 BRAVE_EXE       = _achar_brave()
 TIMEOUT         = 25_000
-CPF_ACESSO, SENHA_ACESSO = security_config.load_credentials()
-# Credenciais isoladas via security_config (sem segredos em texto puro)
+CPF_ACESSO      = "70958933146"
+SENHA_ACESSO    = "Capi095@"
 
 # Pausa rápida a cada N clientes (simula humano virando a página, não dorme)
 BURST_MIN    = 8
@@ -125,8 +135,7 @@ try {
 # CANAIS GUI (usados pela interface gráfica; no modo terminal ficam ociosos)
 # ---------------------------------------------------------------------------
 _stop_event   = threading.Event()   # GUI seta para parar o bot
-_start_event  = threading.Event()   # GUI seta quando login estiver pronto
-_otp_queue    = _queue_mod.Queue()  # GUI envia o código OTP aqui
+_otp_queue    = _queue_mod.Queue()  # Fila do fluxo de login legado
 _status_queue = _queue_mod.Queue()  # Bot envia progresso/status para a GUI
 
 # Keepalive de sessão
@@ -188,11 +197,241 @@ def _keepalive(page):
         _ultimo_keepalive = agora
 
 
+# ---------------------------------------------------------------------------
+# VALIDAÇÃO E NORMALIZAÇÃO DE DADOS (TELEFONE / NOME)
+# ---------------------------------------------------------------------------
+VALID_DDDS = {
+    "11", "12", "13", "14", "15", "16", "17", "18", "19",
+    "21", "22", "24", "27", "28",
+    "31", "32", "33", "34", "35", "37", "38",
+    "41", "42", "43", "44", "45", "46", "47", "48", "49",
+    "51", "53", "54", "55",
+    "61", "62", "63", "64", "65", "66", "67", "68", "69",
+    "71", "73", "74", "75", "77", "79",
+    "81", "82", "83", "84", "85", "86", "87", "88", "89",
+    "91", "92", "93", "94", "95", "96", "97", "98", "99",
+}
+
+
+def normalizar_telefone(valor, ddd_fallback: str = "") -> str:
+    """
+    Normaliza e valida número de telefone brasileiro para preenchimento.
+
+    Regras de conformidade:
+    - Preserva os dígitos originais.
+    - Remove formatações existentes (espaços, traços, parênteses).
+    - Identifica e remove DDI 55 (ex: 5562999999999 -> 62999999999).
+    - Remove zeros de operadora/tronco à esquerda (ex: 062999999999 -> 62999999999).
+    - Valida o DDD contra a tabela oficial da Anatel (nunca aceita '00').
+    - Distingue e preserva telefones de 10 dígitos (fixo/móvel antigo) e 11 dígitos (celular).
+    - Se o número tiver 8 ou 9 dígitos e houver ddd_fallback válido, junta ambos.
+    - NUNCA gera zeros indevidos ("00") e nunca completa artificialmente.
+    - Retorna apenas a string de dígitos (10 ou 11) ou None se inválido.
+    """
+    if valor is None:
+        return None
+
+    s = str(valor).strip()
+    if not s or s.lower() in ("nan", "none", "null", "undefined"):
+        return None
+
+    if s.endswith(".0"):
+        s = s[:-2]
+
+    digits = re.sub(r"\D", "", s)
+    if not digits:
+        return None
+
+    # Se começa com 00 (ex: 0055...), remove prefixo internacional
+    if digits.startswith("00") and len(digits) > 12:
+        digits = digits[2:]
+
+    # Remove zeros de tronco à esquerda se houver DDD válido em seguida
+    while digits.startswith("0") and len(digits) > 11:
+        digits = digits[1:]
+
+    # Trata DDI 55
+    if digits.startswith("55") and len(digits) in (12, 13):
+        pos_ddi = digits[2:]
+        ddd_candidato = pos_ddi[:2]
+        if ddd_candidato in VALID_DDDS:
+            digits = pos_ddi
+
+    if len(digits) == 12 and digits.startswith("0"):
+        digits = digits[1:]
+
+    # Se tem 8 ou 9 dígitos (sem DDD), tenta ddd_fallback se fornecido e válido
+    if len(digits) in (8, 9) and ddd_fallback:
+        ddd_clean = re.sub(r"\D", "", str(ddd_fallback).strip())[:2]
+        if ddd_clean in VALID_DDDS:
+            digits = ddd_clean + digits
+
+    # Validação de tamanho (10 dígitos para fixo / 11 dígitos para celular)
+    if len(digits) not in (10, 11):
+        return None
+
+    # Validação de DDD (rejeita 00 e qualquer DDD inexistente no Brasil)
+    ddd = digits[:2]
+    if ddd not in VALID_DDDS:
+        return None
+
+    return digits
+
+
+def formatar_telefone_visual(digits: str) -> str:
+    """Retorna o telefone formatado visualmente para exibição/logs."""
+    if not digits:
+        return ""
+    if len(digits) == 11:
+        return f"({digits[:2]}) {digits[2:7]}-{digits[7:]}"
+    elif len(digits) == 10:
+        return f"({digits[:2]}) {digits[2:6]}-{digits[6:]}"
+    return digits
+
+
+def extrair_nome_linha(linha) -> str:
+    """Extrai o nome do cliente verificando variações comuns de colunas."""
+    for col in ["NOME", "NOME DO SERVIDOR", "NOME CLIENTE", "NOME_CLIENTE", "CLIENTE", "RAZAO SOCIAL", "RAZAO_SOCIAL"]:
+        if col in linha.index:
+            v = linha.get(col)
+            if v is not None and not pd.isna(v):
+                s = str(v).strip()
+                if s and s.lower() != "nan":
+                    return s
+    for col in linha.index:
+        if "NOME" in str(col).upper():
+            v = linha.get(col)
+            if v is not None and not pd.isna(v):
+                s = str(v).strip()
+                if s and s.lower() != "nan":
+                    return s
+    return "Lead"
+
+
+_COLUNAS_TELEFONE = (
+    "CELULAR", "TELEFONE", "CONTATO", "WHATSAPP", "TEL", "FONE",
+    "NUMERO", "DDD + CELULAR", "TELEFONE CELULAR", "CEL",
+)
+_PADRAO_COLUNA_TELEFONE = re.compile(
+    r"^(?:(?:DDD_\+_)?(?:CELULAR|TELEFONE|FONE|CONTATO|WHATSAPP|TEL|CEL)(?:\d+$|_|$)|NUMERO(?:_?\d+)?$)"
+)
+
+
+def extrair_telefone_linha(linha) -> str:
+    """
+    Localiza e normaliza o telefone do cliente na linha.
+    Suporta:
+    1. Coluna única (CELULAR, TELEFONE, CONTATO, WHATSAPP, TEL, FONE, NUMERO, etc.).
+    2. Colunas separadas de DDD e FONE (incluindo sufixos DDD.1, FONE.1, etc.).
+    3. Qualquer coluna de telefone/celular genérica.
+    Retorna apenas a string de 10 ou 11 dígitos normalizada e validada, ou None se inválido.
+    """
+    ddd_base = str(linha.get("DDD", "")).strip()
+
+    # 1. Procura nas colunas prioritárias de número único
+    for col in (*_COLUNAS_TELEFONE, "CELULAR1", "TELEFONE1"):
+        if col in linha.index:
+            v = linha.get(col)
+            norm = normalizar_telefone(v, ddd_fallback=ddd_base)
+            if norm:
+                return norm
+
+    # 2. Procura em pares DDD + FONE (com prioridade para WhatsApp se houver)
+    candidato = None
+    for i in range(8):
+        sfx = "" if i == 0 else f".{i}"
+        d = str(linha.get(f"DDD{sfx}", "")).strip()
+        f = str(linha.get(f"FONE{sfx}", "")).strip()
+        w = str(linha.get(f"POSSUI-WHATSAPP{sfx}", "0")).strip()
+        if d and f and d.lower() != "nan" and f.lower() != "nan":
+            comb = normalizar_telefone(f, ddd_fallback=d)
+            if comb:
+                if w == "1" and len(comb) == 11:
+                    return comb
+                if candidato is None:
+                    candidato = comb
+
+    if candidato:
+        return candidato
+
+    # 3. Busca genérica em qualquer coluna cujo cabeçalho lembre telefone/celular
+    for col in linha.index:
+        c_upper = str(col).upper()
+        if any(term in c_upper for term in ["CELULAR", "TELEFONE", "FONE", "CONTATO", "WHATSAPP"]) and "DDD" not in c_upper:
+            norm = normalizar_telefone(linha.get(col), ddd_fallback=ddd_base)
+            if norm:
+                return norm
+
+    return None
+
+
+def _chave_coluna(coluna) -> str:
+    return re.sub(r"[\s_.-]+", "_", str(coluna).strip().upper())
+
+
+def preparar_telefones_resultado(df: pd.DataFrame):
+    """Copia o contato original, com a grafia da fonte, para o relatório."""
+    colunas = {_chave_coluna(coluna): coluna for coluna in df.columns}
+    if "telefone_original" not in df.columns:
+        prioritarias = (
+            "TELEFONE_ORIGINAL", "CELULAR_ORIGINAL", "FONE_ORIGINAL",
+            "TELEFONE_PRINCIPAL", "CELULAR_PRINCIPAL", "FONE_PRINCIPAL",
+            *_COLUNAS_TELEFONE,
+        )
+        origem = next(
+            (colunas[_chave_coluna(coluna)] for coluna in prioritarias
+             if _chave_coluna(coluna) in colunas),
+            None,
+        )
+        df["telefone_original"] = df[origem] if origem is not None else ""
+    for coluna in list(df.columns):
+        if _chave_coluna(coluna) == "TELEFONE_SIMULACAO":
+            del df[coluna]
+
+
+def _celular_para_simulacao(valor, ddd="") -> str | None:
+    if not re.fullmatch(r"\+?[\d\s().-]+", str(valor).strip()):
+        return None
+    celular = normalizar_telefone(valor, ddd_fallback=ddd)
+    if celular and len(celular) == 11 and celular[2] == "9" and celular != "99999999999":
+        return celular
+    return None
+
+
+def telefone_autorizado_santander() -> str | None:
+    """A configuração deve ser preenchida somente com autorização do Santander."""
+    return _celular_para_simulacao(os.environ.get("SANTANDER_TELEFONE_AUTORIZADO", ""))
+
+
+def telefones_para_simulacao(linha, telefone_autorizado: str | None) -> tuple[str, ...]:
+    """Devolve os candidatos da própria linha e, por último, o padrão autorizado."""
+    valores = {_chave_coluna(coluna): valor for coluna, valor in linha.items()}
+    ddd_base = valores.get("DDD", "")
+    telefone_original = linha.get("telefone_original", valores.get("TELEFONE_ORIGINAL"))
+    candidatos = [_celular_para_simulacao(telefone_original, valores.get("DDD_ORIGINAL", ddd_base))]
+    for coluna, valor in valores.items():
+        if coluna in ("TELEFONE_ORIGINAL", "TELEFONE_SIMULACAO"):
+            continue
+        if not _PADRAO_COLUNA_TELEFONE.search(coluna):
+            continue
+        sufixo = re.search(r"((?:ALTERNATIV[OA]|SECUNDARI[OA]|ALT)(?:_?\d+)?|\d+)$", coluna)
+        ddd = ddd_base
+        if sufixo:
+            chave = sufixo[1]
+            ddd = valores.get(f"DDD_{chave}", valores.get(f"DDD{chave}", ddd_base))
+        candidatos.append(_celular_para_simulacao(valor, ddd))
+
+    candidatos.append(_celular_para_simulacao(telefone_autorizado))
+    return tuple(dict.fromkeys(candidato for candidato in candidatos if candidato))
+
+
 def _digitar(locator, texto: str):
     """Digita com velocidade de digitador rápido — gera eventos de teclado reais."""
     try:
         locator.click()
         locator.fill("")
+        locator.press("Control+a")
+        locator.press("Backspace")
         locator.type(texto, delay=random.randint(38, 72))
     except Exception:
         locator.fill(texto)
@@ -201,6 +440,35 @@ def _digitar(locator, texto: str):
 # ---------------------------------------------------------------------------
 # SESSÃO / URL
 # ---------------------------------------------------------------------------
+class AcessoSantanderNegado(RuntimeError):
+    pass
+
+
+def _verificar_acesso_santander(ctx):
+    """Interrompe o fluxo se o Santander exibir uma página de acesso negado."""
+    textos_negado = {"access denied", "acesso negado"}
+    for aba in ctx.pages:
+        if urlsplit(aba.url).hostname not in _HOSTS_SANTANDER:
+            continue
+        try:
+            if aba.title().strip().casefold() not in textos_negado:
+                cabecalhos = aba.locator("h1").all_text_contents()
+                if not any(t.strip().casefold() in textos_negado for t in cabecalhos):
+                    continue
+        except PlaywrightError:
+            continue  # A aba pode ter sido fechada ou redirecionada.
+
+        mensagem = "O Santander negou o acesso. Se o erro persistir no login manual, contate o suporte do portal."
+        try:
+            corpo = aba.locator("body").text_content(timeout=1000) or ""
+        except PlaywrightError:
+            corpo = ""
+        referencia = re.search(r"\bReference\s+#([a-z0-9]+(?:\.[a-z0-9]+)+)\b", corpo, re.IGNORECASE)
+        if referencia:
+            mensagem += f" Referência do Santander #{referencia[1]}."
+        raise AcessoSantanderNegado(mensagem)
+
+
 def _url_real(page) -> str:
     """URL real via JS — captura pushState do Angular SPA."""
     try:
@@ -218,11 +486,27 @@ def _encontrar_pagina_formulario(ctx):
     """Varre todas as abas e retorna a primeira com o formulário."""
     for p in ctx.pages:
         try:
-            url = _url_real(p).lower()
-            if "recommendation" in url and "landing" not in url and "login" not in url and "logout" not in url:
+            url = urlsplit(_url_real(p))
+            if (
+                (url.scheme, url.netloc) == (_PORTAL.scheme, _PORTAL.netloc)
+                and url.path.rstrip("/") == _PORTAL.path.rstrip("/")
+            ):
                 return p
         except Exception:
             continue
+    return None
+
+
+def _aguardar_formulario_autenticado(ctx, timeout=None):
+    prazo = None if timeout is None else time.monotonic() + timeout
+    while not _stop_event.is_set() and ctx.pages:
+        _verificar_acesso_santander(ctx)
+        formulario = _encontrar_pagina_formulario(ctx)
+        if formulario is not None:
+            return formulario
+        if prazo is not None and time.monotonic() >= prazo:
+            return None
+        _stop_event.wait(1)
     return None
 
 
@@ -230,8 +514,10 @@ def _achar_pagina_login(ctx):
     """Retorna a aba de login (openid-connect / keycloak / /login)."""
     for p in ctx.pages:
         try:
-            url = p.url.lower()
-            if any(k in url for k in ["openid", "/login", "corp/protocol", "keycloak", "/auth?"]):
+            url = urlsplit(p.url)
+            if url.scheme == "https" and url.hostname in _HOSTS_SANTANDER and any(
+                k in url.path.lower() for k in ("openid", "/login", "corp/protocol", "keycloak", "/auth")
+            ):
                 return p
         except Exception:
             pass
@@ -289,6 +575,7 @@ def tentar_login_automatico(page) -> bool:
     2. Preenchimento CPF+senha — se SSO não funcionar
     """
     ctx = page.context
+    _verificar_acesso_santander(ctx)
 
     # --- Fase 1: SSO silencioso ---
     # Clica "Acessar o Portal" e aguarda 8s para SSO redirecionar automaticamente
@@ -305,12 +592,15 @@ def tentar_login_automatico(page) -> bool:
 
         for _ in range(16):   # aguarda até 8s por SSO
             time.sleep(0.5)
+            _verificar_acesso_santander(ctx)
             if _encontrar_pagina_formulario(ctx) is not None:
                 logger.info("Auto-login: SSO silencioso OK")
                 print("  Auto-login: SSO OK!\n", flush=True)
                 return True
 
         logger.info("Auto-login: SSO não funcionou, tentando CPF+senha")
+    except AcessoSantanderNegado:
+        raise
     except Exception as e:
         logger.warning(f"Auto-login fase SSO: {e}")
 
@@ -318,9 +608,9 @@ def tentar_login_automatico(page) -> bool:
     try:
         lp = _achar_pagina_login(ctx)
         if lp is None:
-            lp = page
+            return False
 
-        logger.info(f"Auto-login: preenchendo form em {lp.url[:80]}")
+        logger.info("Auto-login: preenchendo formulário de login")
         _aplicar_stealth(lp)
 
         try:
@@ -460,6 +750,7 @@ def tentar_login_automatico(page) -> bool:
         otp_avisado = False
         for seg in range(90):
             time.sleep(1)
+            _verificar_acesso_santander(ctx)
             if _encontrar_pagina_formulario(ctx) is not None:
                 logger.info("Auto-login: CPF+senha OK")
                 print("  Auto-login: OK!\n", flush=True)
@@ -515,63 +806,41 @@ def tentar_login_automatico(page) -> bool:
 
         return False
 
+    except AcessoSantanderNegado:
+        raise
     except Exception as e:
         logger.warning(f"Auto-login fase CPF: {e}")
         return False
 
 
-def aguardar_relogin(page):
-    """Tenta auto-login; se falhar aguarda login manual."""
-    ctx = page.context
-
-    found = _encontrar_pagina_formulario(ctx)
-    if found is not None:
-        return found
-
-    logger.warning(f"Sessão expirada. URL: {_url_real(page)}")
-    _status_queue.put({"type": "sessao_expirada"})
-    print(f"\n{'='*50}")
-    print("  SESSÃO EXPIRADA — tentando login automático...")
-    print(f"{'='*50}\n")
-
+def _abrir_portal(page):
     try:
-        if "landing" not in _url_real(page).lower():
-            page.goto(URL_LANDING, wait_until="domcontentloaded", timeout=15_000)
-            time.sleep(2)
-    except Exception:
+        page.goto(URL_LANDING, wait_until="domcontentloaded", timeout=15_000)
+    except PlaywrightTimeoutError:
+        # A página pode completar o carregamento enquanto o bot aguarda o login.
         pass
 
-    if tentar_login_automatico(page):
-        found = _encontrar_pagina_formulario(ctx)
-        if found is not None:
-            return found
 
-    print(f"\n{'='*50}")
-    print("  Auto-login falhou. Faça login manualmente no Brave.")
-    print(f"{'='*50}\n")
+def aguardar_relogin(page):
+    """Aguarda o operador recuperar a sessão pelo portal."""
+    ctx = page.context
+    _verificar_acesso_santander(ctx)
+    if _stop_event.is_set():
+        return None
 
-    for segundo in range(7200):
-        if segundo % 5 == 0:
-            found = _encontrar_pagina_formulario(ctx)
-            if found is not None:
-                print("  Formulário detectado! Continuando...\n")
-                logger.info("Sessão recuperada manualmente.")
-                return found
+    encontrada = _encontrar_pagina_formulario(ctx)
+    if encontrada is not None:
+        return encontrada
 
-        if segundo > 0 and segundo % 300 == 0:
-            try:
-                page.goto(URL_LANDING, wait_until="domcontentloaded", timeout=15_000)
-                time.sleep(2)
-                if tentar_login_automatico(page):
-                    found = _encontrar_pagina_formulario(ctx)
-                    if found is not None:
-                        return found
-            except Exception:
-                pass
+    _status_queue.put({"type": "sessao_expirada"})
+    print(f"Sessão expirada. {_ORIENTACAO_LOGIN}", flush=True)
+    if _achar_pagina_login(ctx) is None and not urlsplit(page.url).path.endswith("/landing-page"):
+        _abrir_portal(page)
 
-        time.sleep(1)
-
-    return None
+    encontrada = _aguardar_formulario_autenticado(ctx, timeout=7200)
+    if encontrada is not None:
+        _status_queue.put({"type": "login_ok"})
+    return encontrada
 
 
 # ---------------------------------------------------------------------------
@@ -611,13 +880,16 @@ def salvar_excel(df: pd.DataFrame, caminho: str, tentativas: int = 5, espera: fl
 def carregar_dados() -> pd.DataFrame:
     if os.path.exists(ARQUIVO_SAIDA):
         print(f"Retomando: lendo '{ARQUIVO_SAIDA}' ...")
-        df = pd.read_excel(ARQUIVO_SAIDA, dtype=str)
-        pendentes = df["Tem_Emprestimo"].isna() | (df["Tem_Emprestimo"].str.strip() == "")
+        df = pd.read_excel(ARQUIVO_SAIDA, dtype=str, keep_default_na=False)
+        pendentes = df["Tem_Emprestimo"].str.strip() == ""
         print(f"  {len(df)} registros | {pendentes.sum()} pendentes.\n")
         return df
 
     print(f"Lendo '{ARQUIVO_ENTRADA}' ...")
-    df = pd.read_csv(ARQUIVO_ENTRADA, sep=None, engine="python", dtype=str, encoding="utf-8-sig")
+    df = pd.read_csv(
+        ARQUIVO_ENTRADA, sep=None, engine="python", dtype=str, encoding="utf-8-sig",
+        keep_default_na=False,
+    )
     df.columns = [c.strip().upper() for c in df.columns]
     coluna_cpf = next((c for c in df.columns if "CPF" in c), None)
     if coluna_cpf is None:
@@ -633,37 +905,39 @@ def carregar_dados() -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 def aguardar_formulario(page):
     for tentativa in range(4):
-        # 1. Verifica se já está no formulário (label Nome aparece)
         try:
-            if page.locator('label').filter(has_text="Nome").count() > 0:
+            # 1. Se já está visível o campo "Nome PF ou Sócio", já estamos no formulário de simulação!
+            lbl_nome = page.locator('label').filter(has_text="Nome")
+            if lbl_nome.count() > 0 and lbl_nome.first.is_visible():
                 return
-        except Exception:
-            pass
 
-        # 2. Verifica se está na tela inicial logada com o botão/link "Ver produtos" e sem o formulário
-        try:
-            ver_produtos = page.locator('text="Ver produtos"')
-            if ver_produtos.count() > 0 and ver_produtos.first.is_visible(timeout=2000):
-                ver_produtos.first.click()
-                time.sleep(1.5)
+            # 2. Se estiver na tela inicial do portal com o card "Ver produtos" / "O produto ideal está aqui", clica nele
+            card_btn = page.locator(':has-text("Ver produtos")').filter(has_text="Ver produtos").last
+            if card_btn.count() > 0 and card_btn.is_visible():
+                try:
+                    card_btn.click()
+                    time.sleep(1.5)
+                except Exception:
+                    pass
                 if page.locator('label').filter(has_text="Nome").count() > 0:
                     return
-        except Exception:
-            pass
 
-        # 3. Se não achou nenhum de imediato, aguarda o form carregar
-        try:
-            page.wait_for_selector('label:has-text("Nome")', timeout=8000)
-            return
+            page.wait_for_selector('label:has-text("Nome")', timeout=6_000)
+            if page.locator('label').filter(has_text="Nome").count() > 0:
+                return
         except PlaywrightTimeoutError:
             pass
-            
-        time.sleep(2)
-        
-    raise PlaywrightTimeoutError("Formulário não encontrado após 3 tentativas")
+        except Exception:
+            pass
+        if tentativa < 3:
+            time.sleep(2)
+    raise PlaywrightTimeoutError("Formulário não encontrado após tentativas")
+
+class TelefoneNaoAceito(RuntimeError):
+    pass
 
 
-def preencher_formulario(page, nome: str, cpf: str, telefone: str):
+def preencher_formulario(page, nome: str, cpf: str, telefones: tuple[str, ...]):
     aguardar_formulario(page)
     _pausa()
     _mover_mouse(page)
@@ -673,9 +947,20 @@ def preencher_formulario(page, nome: str, cpf: str, telefone: str):
     _digitar(page.get_by_label("CPF ou CNPJ"), cpf)
     _pausa()
     _mover_mouse(page)
-    _digitar(page.get_by_label("DDD + Celular"), telefone)
-    _pausa()
-    page.locator('button:has-text("Ver produtos")').click()
+    campo = page.get_by_label("DDD + Celular")
+    botao = page.locator('button:has-text("Ver produtos")')
+    for telefone_simulacao in telefones:
+        _digitar(campo, telefone_simulacao)
+        campo.press("Tab")
+        _pausa()
+        if botao.is_enabled(timeout=1000):
+            valor = campo.input_value(timeout=1000)
+            if re.sub(r"\D", "", valor) == telefone_simulacao:
+                botao.click()
+                return
+
+    campo.fill("")
+    raise TelefoneNaoAceito("O formulário não aceitou os celulares disponíveis para a consulta.")
 
 
 # ---------------------------------------------------------------------------
@@ -778,36 +1063,53 @@ def _confirmar_cancelamento(page):
 
 def _no_formulario(page) -> bool:
     try:
-        return page.locator('label').filter(has_text="Nome").is_visible()
+        lbl_nome = page.locator('label').filter(has_text="Nome")
+        return lbl_nome.count() > 0 and lbl_nome.first.is_visible()
     except Exception:
         return False
 
 
+def _limpar_telefone_visivel(page):
+    campo = page.get_by_label("DDD + Celular")
+    try:
+        if campo.is_visible() and campo.input_value(timeout=1000):
+            campo.fill("", timeout=1000)
+    except PlaywrightError:
+        pass
+
+
 def voltar_ao_formulario(page):
+    _verificar_acesso_santander(page.context)
+    if sessao_expirada(page):
+        return
     _confirmar_cancelamento(page)
     if _no_formulario(page):
+        _limpar_telefone_visivel(page)
         return
     for _ in range(4):
         try:
             page.go_back(wait_until="domcontentloaded", timeout=5000)
-            
-            # Espera inteligente ao invés de sleep fixo de 0.8s
-            try:
-                page.wait_for_selector('button:has-text("Ver produtos")', timeout=1200)
-            except Exception:
-                pass
-                
-            _confirmar_cancelamento(page)
-            if _no_formulario(page):
-                return
-        except Exception:
+        except PlaywrightError:
             break
+        _verificar_acesso_santander(page.context)
+        if sessao_expirada(page):
+            return
+        time.sleep(0.8)
+        _confirmar_cancelamento(page)
+        if _no_formulario(page):
+            _limpar_telefone_visivel(page)
+            return
+    _verificar_acesso_santander(page.context)
+    if sessao_expirada(page):
+        return
     if not _no_formulario(page):
         try:
             page.goto(URL_FORMULARIO, wait_until="domcontentloaded", timeout=15_000)
             time.sleep(1.5)
         except Exception:
             pass
+        _verificar_acesso_santander(page.context)
+        _limpar_telefone_visivel(page)
 
 
 def _fechar_abas_extras(ctx, page_principal):
@@ -828,37 +1130,38 @@ def _fechar_abas_extras(ctx, page_principal):
 # ---------------------------------------------------------------------------
 # LOOP PRINCIPAL
 # ---------------------------------------------------------------------------
-def processar_clientes(page, df: pd.DataFrame) -> pd.DataFrame:
+def _ordem_clientes(df: pd.DataFrame, reprocessar_erros: bool) -> list:
+    status = df["Tem_Emprestimo"].fillna("").str.strip()
+    if reprocessar_erros:
+        return df.index[status.isin(STATUS_REPROCESSAVEIS)].tolist()
+
+    # Prioriza a leva de clientes nunca tentados antes dos erros anteriores.
+    pendente = status.isin(("", "Erro"))
+    feitos = df.index[~pendente]
+    ultimo_feito = feitos.max() if len(feitos) else -1
+    indices = df.index[pendente]
+    return indices[indices > ultimo_feito].tolist() + indices[indices <= ultimo_feito].tolist()
+
+
+def processar_clientes(page, df: pd.DataFrame, reprocessar_erros: bool = False) -> pd.DataFrame:
+    preparar_telefones_resultado(df)
+    telefone_autorizado = telefone_autorizado_santander()
     total = len(df)
+    feitos = int((df["Tem_Emprestimo"].fillna("").str.strip() != "").sum())
     processados_no_burst = 0
     proximo_descanso = random.randint(BURST_MIN, BURST_MAX)
 
-    # Prioriza a leva de clientes nunca tentados (após o último já processado)
-    # antes de voltar para os poucos "buracos" espalhados no meio do que já foi feito
-    # (clientes que ficaram pendentes por sessão expirada/erro em execuções anteriores).
-    _col = df["Tem_Emprestimo"]
-    _status = _col.astype(str).str.strip()
-    _pendente = _col.isna() | (_status == "") | (_status == "Erro")
-    _feitos_idx = df.index[~_pendente]
-    _ultimo_feito = _feitos_idx.max() if len(_feitos_idx) else -1
-    _pend_idx = df.index[_pendente].tolist()
-    ordem = [i for i in _pend_idx if i > _ultimo_feito] + [i for i in _pend_idx if i <= _ultimo_feito]
-
-    for idx in ordem:
+    for idx in _ordem_clientes(df, reprocessar_erros):
         linha = df.loc[idx]
         if _stop_event.is_set():
             logger.info("Bot parado pelo usuário.")
             print("\nBot parado.")
             break
 
-        ja_feito = str(df.at[idx, "Tem_Emprestimo"]).strip()
-        if ja_feito and ja_feito != "nan" and ja_feito != "Erro":
-            continue
+        ja_feito = pd.notna(linha["Tem_Emprestimo"]) and bool(linha["Tem_Emprestimo"].strip())
 
-        nome    = str(linha.get("NOME", "Lead")).strip() or "Lead"
+        nome    = extrair_nome_linha(linha)
         cpf_raw = str(linha.get("CPF/CNPJ", "")).strip()
-        ddd     = str(linha.get("DDD", "")).strip()
-        fone    = str(linha.get("FONE", "")).strip()
 
         # CPF pode ter 14 dígitos nesta planilha (CPF preenchido com zeros à esquerda)
         _cpf_digits = "".join(ch for ch in cpf_raw if ch.isdigit())
@@ -868,61 +1171,60 @@ def processar_clientes(page, df: pd.DataFrame) -> pd.DataFrame:
         else:
             cpf = _cpf_digits.zfill(11)
 
-        # Busca melhor telefone: prioriza celular com WhatsApp em múltiplas colunas
-        telefone = None
-        for _i in range(8):
-            _sfx = "" if _i == 0 else f".{_i}"
-            _d = str(linha.get(f"DDD{_sfx}", "")).strip()
-            _f = str(linha.get(f"FONE{_sfx}", "")).strip()
-            _w = str(linha.get(f"POSSUI-WHATSAPP{_sfx}", "0")).strip()
-            if _d and _f and _d != "nan" and _f != "nan":
-                _comb = "".join(ch for ch in (_d + _f) if ch.isdigit())
-                if len(_comb) == 11 and _comb[2] == "9":
-                    if _w == "1":
-                        telefone = _comb
-                        break
-                    if telefone is None:
-                        telefone = _comb
-        if telefone is None:
-            _ddd2 = "".join(ch for ch in ddd if ch.isdigit())[:2].zfill(2)
-            telefone = _ddd2 + "999999999"
-
         if len(cpf) != 11:
+            feitos += not ja_feito
             df.at[idx, "Tem_Emprestimo"] = "CPF Inválido"
             salvar_excel(df, ARQUIVO_SAIDA)
             print(f"[{idx+1}/{total}] CPF inválido, pulando.")
             continue
 
-        cpf_mascarado = security_config.mask_cpf(cpf)
-        print(f"[{idx+1}/{total}] {nome[:28]:<28} CPF: {cpf_mascarado} ...", end=" ", flush=True)
-        logger.info(f"[{idx+1}/{total}] {nome} CPF: {cpf_mascarado}")
+        telefones = telefones_para_simulacao(linha, telefone_autorizado)
+        telefone_original = linha["telefone_original"]
+        original_normalizado = normalizar_telefone(telefone_original, ddd_fallback=linha.get("DDD", ""))
+        fone_fmt = formatar_telefone_visual(original_normalizado)
+        if not fone_fmt and pd.notna(telefone_original):
+            fone_fmt = str(telefone_original)
+        print(f"[{idx+1}/{total}] {nome[:24]:<24} CPF: {cpf} Tel: {fone_fmt} ...", end=" ", flush=True)
+        logger.info(f"[{idx+1}/{total}] {nome} CPF: {cpf} Tel: {fone_fmt}")
 
-        _keepalive(page)
-        _fechar_abas_extras(page.context, page)
+        if telefones:
+            _verificar_acesso_santander(page.context)
+            if sessao_expirada(page):
+                nova = aguardar_relogin(page)
+                if nova is None:
+                    break
+                page = nova
+                processados_no_burst = 0
+                proximo_descanso = random.randint(BURST_MIN, BURST_MAX)
 
-        if sessao_expirada(page):
-            nova = aguardar_relogin(page)
-            if nova is None:
-                break
-            page = nova
-            processados_no_burst = 0
-            proximo_descanso = random.randint(BURST_MIN, BURST_MAX)
+            _keepalive(page)
+            _fechar_abas_extras(page.context, page)
+            time.sleep(random.uniform(4.0, 7.0))
+        else:
+            _limpar_telefone_visivel(page)
+            logger.warning(f"  [{idx+1}] Sem celular válido ou padrão autorizado para a consulta.")
 
-        # Pausa entre clientes (reduzida de 4-7s para 1.5-2.5s, mantendo aleatoriedade)
-        time.sleep(random.uniform(1.5, 2.5))
-
-        status = "Erro"
-        for tentativa in range(2):
+        status = "Erro" if telefones else PENDENCIA_TELEFONE
+        for tentativa in range(2 if telefones else 0):
+            _verificar_acesso_santander(page.context)
             try:
-                preencher_formulario(page, nome, cpf, telefone)
+                preencher_formulario(page, nome, cpf, telefones)
                 clicar_simular_consignado(page)
                 fechar_modais(page)
                 status = verificar_refinanciamento(page)
+                _verificar_acesso_santander(page.context)
                 print(status)
                 logger.info(f"  → {status}")
                 break
 
+            except AcessoSantanderNegado:
+                raise
+            except TelefoneNaoAceito as e:
+                logger.warning(f"  [{idx+1}] {e}")
+                status = PENDENCIA_TELEFONE
+                break
             except PlaywrightTimeoutError as e:
+                _verificar_acesso_santander(page.context)
                 msg = str(e).splitlines()[0][:60]
                 logger.warning(f"  TIMEOUT t{tentativa+1} [{idx+1}]: {msg}")
                 if tentativa == 0:
@@ -930,8 +1232,7 @@ def processar_clientes(page, df: pd.DataFrame) -> pd.DataFrame:
                     if sessao_expirada(page):
                         nova = aguardar_relogin(page)
                         if nova is None:
-                            status = "Erro"
-                            break
+                            return df
                         page = nova
                         processados_no_burst = 0
                     else:
@@ -941,6 +1242,7 @@ def processar_clientes(page, df: pd.DataFrame) -> pd.DataFrame:
                     status = "Erro"
 
             except Exception as e:
+                _verificar_acesso_santander(page.context)
                 msg = str(e)
                 logger.warning(f"  ERRO t{tentativa+1} [{idx+1}]: {msg}")
                 if "não disponível" in msg.lower() or "consórcio" in msg.lower():
@@ -952,8 +1254,7 @@ def processar_clientes(page, df: pd.DataFrame) -> pd.DataFrame:
                     if sessao_expirada(page):
                         nova = aguardar_relogin(page)
                         if nova is None:
-                            status = "Erro"
-                            break
+                            return df
                         page = nova
                         processados_no_burst = 0
                     else:
@@ -962,13 +1263,12 @@ def processar_clientes(page, df: pd.DataFrame) -> pd.DataFrame:
                     print("ERRO")
                     status = "Erro"
 
-        # Salva o Excel a cada 10 clientes para evitar o gargalo gigantesco de I/O
-        # (gravar um arquivo de 5MB a cada linha custa ~2 a 3 segundos por cliente)
+        if status == PENDENCIA_TELEFONE:
+            print(status)
+        feitos += not ja_feito
         df.at[idx, "Tem_Emprestimo"] = status
-        
-        # Só salva o arquivo principal a cada 10 registros para otimizar
-        if processados_no_burst % 10 == 0 or idx == ordem[-1]:
-            salvar_excel(df, ARQUIVO_SAIDA)
+        salvar_excel(df, ARQUIVO_SAIDA)
+        if status != PENDENCIA_TELEFONE:
             df_sim = df[df["Tem_Emprestimo"] == "Sim"]
             if not df_sim.empty:
                 salvar_excel(df_sim, "com_refinanciamento.xlsx")
@@ -977,15 +1277,19 @@ def processar_clientes(page, df: pd.DataFrame) -> pd.DataFrame:
         _status_queue.put({
             "type":   "progress",
             "idx":    idx + 1,
+            "feitos": feitos,
             "total":  total,
             "nome":   nome,
             "cpf":    cpf,
+            "fone":   fone_fmt,
             "status": status,
             "sim":    int((df["Tem_Emprestimo"] == "Sim").sum()),
             "nao":    int((df["Tem_Emprestimo"] == "Não").sum()),
-            "erros":  int(df["Tem_Emprestimo"].isin(["Erro", "CPF Inválido"]).sum()),
+            "erros":  int(df["Tem_Emprestimo"].isin(STATUS_ERRO).sum()),
         })
 
+        if status == PENDENCIA_TELEFONE:
+            continue
         voltar_ao_formulario(page)
         processados_no_burst += 1
 
@@ -1002,17 +1306,43 @@ def processar_clientes(page, df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# MAIN GUI (chamado pela interface gráfica)
+# INICIALIZAÇÃO (interface gráfica e terminal)
 # ---------------------------------------------------------------------------
-def main_gui(num_workers: int = 1, coordinator_holder: list = None):
-    """Versão sem input() — sincroniza com a GUI via _start_event e _status_queue."""
+def _executar_no_portal(df, reprocessar_erros: bool = False):
+    _status_queue.put({"type": "log", "msg": "Abrindo Brave..."})
+    with sync_playwright() as pw:
+        ctx = pw.chromium.launch_persistent_context(
+            user_data_dir=PERFIL_DIR,
+            executable_path=BRAVE_EXE,
+            headless=False,
+            locale="pt-BR",
+            no_viewport=True,
+        )
+        try:
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            _abrir_portal(page)
+            _status_queue.put({"type": "aguardando_login"})
+            print(_ORIENTACAO_LOGIN, flush=True)
+
+            page = _aguardar_formulario_autenticado(ctx)
+            if page is None:
+                return None
+
+            _status_queue.put({"type": "rodando"})
+            return processar_clientes(page, df, reprocessar_erros=reprocessar_erros)
+        finally:
+            ctx.close()
+
+
+def main_gui(reprocessar_erros: bool = False):
+    """Executa o bot em segundo plano e envia o progresso para a interface."""
     df = carregar_dados()
 
     # Envia contagens iniciais do arquivo já existente
     sim0   = int((df["Tem_Emprestimo"] == "Sim").sum())
     nao0   = int((df["Tem_Emprestimo"] == "Não").sum())
-    erros0 = int(df["Tem_Emprestimo"].isin(["Erro", "CPF Inválido"]).sum())
-    feitos0 = sim0 + nao0 + erros0
+    erros0 = int(df["Tem_Emprestimo"].isin(STATUS_ERRO).sum())
+    feitos0 = int((df["Tem_Emprestimo"].fillna("").str.strip() != "").sum())
     _status_queue.put({
         "type": "init_stats",
         "total":  len(df),
@@ -1022,105 +1352,21 @@ def main_gui(num_workers: int = 1, coordinator_holder: list = None):
         "erros":  erros0,
     })
 
-    _status_queue.put({"type": "log", "msg": f"Iniciando Bot com {num_workers} Brave(s)..."})
+    if reprocessar_erros and not _ordem_clientes(df, reprocessar_erros):
+        _status_queue.put({"type": "log", "msg": "Nenhum erro ou pendência de telefone para reprocessar."})
+        return
 
-    from multi_brave import MultiBraveCoordinator
-    coord = MultiBraveCoordinator(df, ARQUIVO_SAIDA, _status_queue, _stop_event)
-    if coordinator_holder is not None:
-        coordinator_holder.append(coord)
-
-    _status_queue.put({"type": "rodando"})
-    coord.start(num_workers)
-    coord.wait_all()
-
-    sim   = (coord.queue_mgr.df["Tem_Emprestimo"] == "Sim").sum()
-    nao   = (coord.queue_mgr.df["Tem_Emprestimo"] == "Não").sum()
-    erros = coord.queue_mgr.df["Tem_Emprestimo"].isin(["Erro", "CPF Inválido"]).sum()
-    _status_queue.put({"type": "log",
-                       "msg": f"Concluído! Sim={sim} | Não={nao} | Erros={erros}"})
-    _status_queue.put({"type": "stopped"})
-    return
-
-
-def main_gui_legacy():
-    """Modo legado com um único contexto persistente no perfil padrão."""
-    df = carregar_dados()
-    _status_queue.put({"type": "log", "msg": "Abrindo Brave (legado)..."})
-
-    with sync_playwright() as pw:
-        ctx = pw.chromium.launch_persistent_context(
-            user_data_dir=PERFIL_DIR,
-            executable_path=BRAVE_EXE,
-            headless=False,
-            ignore_default_args=["--enable-automation"],
-            args=["--no-first-run", "--lang=pt-BR",
-                  "--disable-blink-features=AutomationControlled"],
-            viewport={"width": 1280, "height": 800},
-            locale="pt-BR",
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/136.0.0.0 Safari/537.36 Brave/136"
-            ),
-        )
-        ctx.add_init_script(STEALTH_JS)
-        ctx.on("page", lambda p: _aplicar_stealth(p))
-
-        # Fecha automaticamente qualquer nova aba que não seja login
-        def _auto_fechar_aba(nova_aba):
-            _aplicar_stealth(nova_aba)
-            def _checar():
-                time.sleep(1.5)
-                try:
-                    url = nova_aba.url.lower()
-                    if not any(k in url for k in ["openid", "/login", "corp/protocol",
-                                                   "keycloak", "/auth?", "recommendation",
-                                                   "parceirosantander", "landing"]):
-                        nova_aba.close()
-                except Exception:
-                    pass
-            threading.Thread(target=_checar, daemon=True).start()
-
-        ctx.on("page", _auto_fechar_aba)
-
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        _aplicar_stealth(page)
-
-        # Vai para landing page (sempre acessível, sem session_code que expira)
-        try:
-            page.goto(URL_LANDING, wait_until="domcontentloaded", timeout=15_000)
-        except Exception:
-            pass
-
-        _status_queue.put({"type": "aguardando_login"})
-
-        # Tenta SSO silencioso imediatamente
-        if not _stop_event.is_set():
-            tentar_login_automatico(page)
-
-        # Aguarda formulário aparecer (auto-detecta a cada 2s)
-        while not _stop_event.is_set():
-            found = _encontrar_pagina_formulario(ctx)
-            if found is not None:
-                page = found
-                break
-            time.sleep(2)
-
-        if _stop_event.is_set():
-            ctx.close()
-            return
-
-        _status_queue.put({"type": "rodando"})
-        df = processar_clientes(page, df)
-        ctx.close()
+    df = _executar_no_portal(df, reprocessar_erros=reprocessar_erros)
+    if df is None:
+        return
 
     salvar_excel(df, ARQUIVO_SAIDA)
     sim   = (df["Tem_Emprestimo"] == "Sim").sum()
     nao   = (df["Tem_Emprestimo"] == "Não").sum()
-    erros = df["Tem_Emprestimo"].isin(["Erro", "CPF Inválido"]).sum()
+    erros = df["Tem_Emprestimo"].isin(STATUS_ERRO).sum()
+    pendencias = (df["Tem_Emprestimo"] == PENDENCIA_TELEFONE).sum()
     _status_queue.put({"type": "log",
-                       "msg": f"Concluído! Sim={sim} | Não={nao} | Erros={erros}"})
-    _status_queue.put({"type": "stopped"})
+                       "msg": f"Concluído! Sim={sim} | Não={nao} | Erros={erros} | Pendências de telefone={pendencias}"})
 
 
 # ---------------------------------------------------------------------------
@@ -1128,64 +1374,12 @@ def main_gui_legacy():
 # ---------------------------------------------------------------------------
 def main():
     df = carregar_dados()
-
-    print("Abrindo Brave...")
-    with sync_playwright() as pw:
-        ctx = pw.chromium.launch_persistent_context(
-            user_data_dir=PERFIL_DIR,
-            executable_path=BRAVE_EXE,
-            headless=False,
-            ignore_default_args=["--enable-automation"],
-            args=[
-                "--no-first-run",
-                "--lang=pt-BR",
-                "--disable-blink-features=AutomationControlled",
-            ],
-            viewport={"width": 1280, "height": 800},
-            locale="pt-BR",
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/136.0.0.0 Safari/537.36 Brave/136"
-            ),
-        )
-
-        ctx.add_init_script(STEALTH_JS)
-
-        # Aplica stealth em toda nova aba que abrir + fecha abas indesejadas
-        ctx.on("page", lambda p: _aplicar_stealth(p))
-
-        def _auto_fechar_aba_terminal(nova_aba):
-            def _checar():
-                time.sleep(1.5)
-                try:
-                    url = nova_aba.url.lower()
-                    if not any(k in url for k in ["openid", "/login", "corp/protocol",
-                                                   "keycloak", "/auth?", "recommendation",
-                                                   "parceirosantander", "landing"]):
-                        nova_aba.close()
-                except Exception:
-                    pass
-            threading.Thread(target=_checar, daemon=True).start()
-
-        ctx.on("page", _auto_fechar_aba_terminal)
-
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        _aplicar_stealth(page)
-        page.goto(URL_FORMULARIO)
-
-        print("\nFaça o login no Brave se necessário.")
-        print("Quando estiver no formulário (Nome/CPF/Celular), pressione ENTER.")
-        input()
-
-        encontrada = _encontrar_pagina_formulario(ctx)
-        if encontrada:
-            page = encontrada
-
-        status_stealth = "OK" if _STEALTH_LIB else "não instalado"
-        print(f"Iniciando... (stealth: {status_stealth}, burst: {BURST_MIN}-{BURST_MAX} clientes)\n")
-        df = processar_clientes(page, df)
-        ctx.close()
+    try:
+        df = _executar_no_portal(df)
+    except AcessoSantanderNegado as e:
+        raise SystemExit(str(e)) from None
+    if df is None:
+        return
 
     salvar_excel(df, ARQUIVO_SAIDA)
     print(f"\nConcluído! Salvo em '{ARQUIVO_SAIDA}'.")
@@ -1197,8 +1391,9 @@ def main():
 
     sim   = (df["Tem_Emprestimo"] == "Sim").sum()
     nao   = (df["Tem_Emprestimo"] == "Não").sum()
-    erros = df["Tem_Emprestimo"].isin(["Erro", "CPF Inválido"]).sum()
-    print(f"\nResumo: Sim={sim} | Não={nao} | Erros={erros}")
+    erros = df["Tem_Emprestimo"].isin(STATUS_ERRO).sum()
+    pendencias = (df["Tem_Emprestimo"] == PENDENCIA_TELEFONE).sum()
+    print(f"\nResumo: Sim={sim} | Não={nao} | Erros={erros} | Pendências de telefone={pendencias}")
 
 
 if __name__ == "__main__":

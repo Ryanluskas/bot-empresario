@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="empS" x1="10%" y1="5%" x2="90%" y2="95%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="50%" stop-color="#C0C0C0"/>
+      <stop offset="100%" stop-color="#71717A"/>
+    </linearGradient>
+    <linearGradient id="empGS" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="50%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#B45309"/>
+    </linearGradient>
+  </defs>
+  <!-- Head & Crown Crest -->
+  <polygon points="98,38 128,24 158,38 150,72 128,84 106,72" fill="url(#empS)"/>
+  <polygon points="128,24 158,38 150,72 128,84" fill="#A1A1AA"/>
+  <!-- Shoulders & Blazers -->
+  <polygon points="34,118 94,88 114,206 50,186" fill="url(#empS)"/>
+  <polygon points="222,118 162,88 142,206 206,186" fill="#71717A"/>
+  <!-- Crisp White Collar V -->
+  <polygon points="94,88 162,88 128,198" fill="#FFFFFF"/>
+  <!-- Lapels -->
+  <polygon points="94,88 68,120 94,142 80,156 122,222 128,198" fill="#E4E4E7"/>
+  <polygon points="162,88 188,120 162,142 176,156 134,222 128,198" fill="#52525B"/>
+  <!-- Bold Gold Tie -->
+  <polygon points="114,88 142,88 136,112 120,112" fill="#FDE68A"/>
+  <polygon points="120,112 136,112 145,192 128,224 111,192" fill="url(#empGS)"/>
+</svg>
